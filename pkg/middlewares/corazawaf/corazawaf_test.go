@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -291,4 +292,141 @@ func TestCorazaWAF_InvalidIPStrategy(t *testing.T) {
 		IPStrategy: &dynamic.IPStrategy{ExcludedIPs: []string{"not-a-cidr"}},
 	}, "test")
 	require.Error(t, err)
+}
+
+func TestCorazaWAF_LogsOneLinePerDecision(t *testing.T) {
+	// Two scoring rules and one that decides, like the CRS.
+	directives := []string{
+		`SecAction "id:9000010,phase:1,pass,nolog,setvar:tx.score=0"`,
+		`SecRule ARGS:a "@contains one" "id:9000011,phase:1,pass,log,msg:'First',logdata:'%{MATCHED_VAR}',setvar:tx.score=+3"`,
+		`SecRule ARGS:a "@contains two" "id:9000012,phase:1,pass,log,msg:'Second',setvar:tx.score=+3"`,
+		`SecRule TX:score "@ge 5" "id:9000013,phase:1,deny,status:403,log,msg:'Score %{tx.score}'"`,
+		`SecRule ARGS:direct "@contains bad" "id:9000014,phase:1,deny,status:403,log,msg:'Direct',logdata:'%{MATCHED_VAR}'"`,
+	}
+
+	testCases := []struct {
+		desc            string
+		engine          string
+		level           zerolog.Level
+		query           string
+		expectedStatus  int
+		expectedMessage string // empty when nothing is logged.
+		expectedRuleID  float64
+		expectedVerdict string
+		expectedData    string
+		expectedReasons []any
+	}{
+		{
+			desc:            "blocked",
+			engine:          "On",
+			level:           zerolog.InfoLevel,
+			query:           "a=one+two",
+			expectedStatus:  http.StatusForbidden,
+			expectedMessage: "WAF: request blocked",
+			expectedRuleID:  9000013,
+			expectedVerdict: "Score 6",
+			expectedReasons: []any{"9000011 First: one two", "9000012 Second:"},
+		},
+		{
+			desc:            "blocked by a single rule",
+			engine:          "On",
+			level:           zerolog.InfoLevel,
+			query:           "direct=bad",
+			expectedStatus:  http.StatusForbidden,
+			expectedMessage: "WAF: request blocked",
+			expectedRuleID:  9000014,
+			expectedVerdict: "Direct",
+			expectedData:    "bad",
+			expectedReasons: []any{},
+		},
+		{
+			desc:            "detection only",
+			engine:          "DetectionOnly",
+			level:           zerolog.InfoLevel,
+			query:           "a=one+two",
+			expectedStatus:  http.StatusOK,
+			expectedMessage: "WAF: request would be blocked",
+			expectedRuleID:  9000013,
+			expectedVerdict: "Score 6",
+			expectedReasons: []any{"9000011 First: one two", "9000012 Second:"},
+		},
+		{
+			desc:           "allowed with a match",
+			engine:         "On",
+			level:          zerolog.InfoLevel,
+			query:          "a=one",
+			expectedStatus: http.StatusOK,
+		},
+		{
+			desc:            "allowed with a match at debug level",
+			engine:          "On",
+			level:           zerolog.DebugLevel,
+			query:           "a=one",
+			expectedStatus:  http.StatusOK,
+			expectedMessage: "WAF: rules matched, request allowed",
+			expectedReasons: []any{"9000011 First: one"},
+		},
+		{
+			desc:           "no match at debug level",
+			engine:         "On",
+			level:          zerolog.DebugLevel,
+			query:          "a=other",
+			expectedStatus: http.StatusOK,
+		},
+	}
+
+	for _, test := range testCases {
+		t.Run(test.desc, func(t *testing.T) {
+			var logs bytes.Buffer
+			ctx := zerolog.New(&logs).Level(test.level).WithContext(t.Context())
+
+			next := http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
+				rw.WriteHeader(http.StatusOK)
+			})
+
+			handler, err := New(ctx, next, dynamic.CorazaWAF{
+				Directives: append([]string{"SecRuleEngine " + test.engine}, directives...),
+			}, "test")
+			require.NoError(t, err)
+			logs.Reset() // Drop the line about creating the middleware.
+
+			req := httptest.NewRequest(http.MethodGet, "http://example.com/path?"+test.query, nil)
+			req.RequestURI = ""
+			req.URL = &url.URL{Path: "/path", RawQuery: test.query}
+			req.RemoteAddr = "203.0.113.7:1234"
+
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, req)
+			assert.Equal(t, test.expectedStatus, recorder.Code)
+
+			if test.expectedMessage == "" {
+				assert.Empty(t, logs.String())
+				return
+			}
+
+			// Unmarshal fails when there is more than one line.
+			var line map[string]any
+			require.NoError(t, json.Unmarshal(logs.Bytes(), &line), logs.String())
+
+			assert.Equal(t, test.expectedMessage, line["message"])
+			assert.Equal(t, "203.0.113.7", line["client_ip"])
+			assert.Equal(t, http.MethodGet, line["method"])
+			assert.Equal(t, "example.com", line["host"])
+			assert.Equal(t, "/path?"+test.query, line["uri"])
+			assert.Equal(t, test.expectedReasons, line["reasons"])
+			if test.expectedRuleID != 0 {
+				assert.Equal(t, test.expectedRuleID, line["rule_id"])
+				assert.Equal(t, test.expectedVerdict, line["verdict"])
+			}
+			if test.expectedData != "" {
+				assert.Equal(t, test.expectedData, line["data"])
+			}
+		})
+	}
+}
+
+func TestShorten(t *testing.T) {
+	assert.Equal(t, "short", shorten("short"))
+	assert.Equal(t, strings.Repeat("検", 100)+"...", shorten(strings.Repeat("検", 101)))
+	assert.Equal(t, "a?b", shorten("a\xff\xfeb"))
 }

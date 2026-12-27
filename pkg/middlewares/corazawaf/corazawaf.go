@@ -35,6 +35,7 @@ type corazaWAF struct {
 	inspectResp bool
 	ipStrategy  ip.Strategy // nil when not configured.
 	name        string
+	logger      zerolog.Logger
 }
 
 // New builds a new Coraza WAF middleware.
@@ -44,8 +45,7 @@ func New(ctx context.Context, next http.Handler, config dynamic.CorazaWAF, middl
 	logger.Debug().Msg("Creating middleware")
 
 	cfg := coraza.NewWAFConfig().
-		WithRequestBodyAccess().
-		WithErrorCallback(buildErrorCallback(*logger))
+		WithRequestBodyAccess()
 
 	if config.InspectResponseBody {
 		cfg = cfg.WithResponseBodyAccess()
@@ -106,6 +106,7 @@ func New(ctx context.Context, next http.Handler, config dynamic.CorazaWAF, middl
 		inspectResp: config.InspectResponseBody,
 		ipStrategy:  ipStrategy,
 		name:        middlewareName,
+		logger:      *logger,
 	}, nil
 }
 
@@ -174,92 +175,69 @@ func (c compositeFS) Glob(pattern string) ([]string, error) {
 	return fs.Glob(c.crs, pattern)
 }
 
-// buildErrorCallback returns the Coraza error callback closed over the middleware logger.
-//
-// Coraza calls this only when a rule fires AND the rule has the log action
-// (i.e. not nolog). Rules that carry nolog are filtered by Coraza before this
-// callback is invoked — we do not need to check for it ourselves.
-//
-// The callback maps Coraza's eight-level severity scale to zerolog levels and
-// emits a structured log line with the key rule fields.
-func buildErrorCallback(logger zerolog.Logger) func(types.MatchedRule) {
-	return func(rule types.MatchedRule) {
-		ev := severityEvent(logger, rule.Rule().Severity()).
-			Int("rule_id", rule.Rule().ID()).
-			Int("phase", int(rule.Rule().Phase())).
-			Str("severity", rule.Rule().Severity().String()).
-			Str("action", corazaAction(rule.ErrorLog())).
-			Str("message", rule.Message()).
-			Str("uri", rule.URI()).
-			Str("client_ip", rule.ClientIPAddress()).
-			Bool("disruptive", rule.Disruptive())
-
-		if d := rule.Data(); d != "" {
-			ev = ev.Str("data", d)
+// logDecision writes one line for a request that the WAF blocked, or would have blocked in
+// DetectionOnly mode, with the rules that led to it. Matches on other requests are logged at debug.
+func (c *corazaWAF) logDecision(req *http.Request, tx types.Transaction) {
+	msg, ev := "WAF: request blocked", c.logger.Warn()
+	it := tx.Interruption()
+	if it == nil {
+		// Not part of Coraza's public interface yet.
+		if d, ok := tx.(interface{ DetectionOnlyInterruption() *types.Interruption }); ok {
+			it = d.DetectionOnlyInterruption()
 		}
-		if tags := rule.Rule().Tags(); len(tags) > 0 {
-			ev = ev.Strs("tags", tags)
-		}
-
-		if rule.Disruptive() {
-			ev.Msg("WAF: rule triggered")
-		} else {
-			// Disruptive()=false covers two distinct cases:
-			//  1. Rule has no disruptive action (log/setvar/tag only) — always passes through.
-			//  2. Rule has a disruptive action but SecRuleEngine is DetectionOnly.
-			// Both are non-blocking; the rule_id and action fields distinguish them.
-			ev.Msg("WAF: rule matched")
-		}
+		msg = "WAF: request would be blocked"
 	}
+	if it == nil {
+		msg, ev = "WAF: rules matched, request allowed", c.logger.Debug()
+	}
+	if !ev.Enabled() {
+		return
+	}
+
+	var clientIP string
+	var reasons []string
+	for _, m := range tx.MatchedRules() {
+		// Skip nolog rules, such as the CRS set-up rules.
+		if l, ok := m.(interface{ Log() bool }); ok && !l.Log() {
+			continue
+		}
+		clientIP = m.ClientIPAddress()
+		if it != nil && m.Rule().ID() == it.RuleID {
+			ev = ev.Int("rule_id", it.RuleID).Str("verdict", m.Message())
+			if d := m.Data(); d != "" {
+				ev = ev.Str("data", shorten(d))
+			}
+			continue
+		}
+		reasons = append(reasons, strings.TrimSpace(fmt.Sprintf("%d %s: %s", m.Rule().ID(), m.Message(), shorten(m.Data()))))
+	}
+	if it == nil && len(reasons) == 0 {
+		return
+	}
+
+	ev.Str("client_ip", clientIP).
+		Str("method", req.Method).
+		Str("host", req.Host).
+		Str("uri", shorten(req.URL.RequestURI())).
+		Strs("reasons", reasons).
+		Msg(msg)
 }
 
-// severityEvent maps Coraza's numeric severity (0 = most severe) to a zerolog event.
-//
-//	0 Emergency, 1 Alert, 2 Critical, 3 Error → Error
-//	4 Warning                                  → Warn
-//	5 Notice, 6 Info                           → Info
-//	7 Debug                                    → Debug
-//	-1 Unset (no severity action on the rule)  → Warn
-func severityEvent(logger zerolog.Logger, sev types.RuleSeverity) *zerolog.Event {
-	switch {
-	case sev >= types.RuleSeverityEmergency && sev <= types.RuleSeverityError:
-		return logger.Error()
-	case sev == types.RuleSeverityWarning:
-		return logger.Warn()
-	case sev == types.RuleSeverityNotice || sev == types.RuleSeverityInfo:
-		return logger.Info()
-	case sev == types.RuleSeverityDebug:
-		return logger.Debug()
-	default: // RuleSeverityUnset (-1) or any future value
-		return logger.Warn()
+// shorten limits request data in the log, which can be long, binary or private.
+func shorten(s string) string {
+	const limit = 100
+	s = strings.ToValidUTF8(s, "?")
+	if r := []rune(s); len(r) > limit {
+		return string(r[:limit]) + "..."
 	}
-}
-
-// corazaAction extracts the action word from Coraza's pre-formatted ErrorLog string.
-// ErrorLog() format: [client "IP"] Coraza: Access {action} (phase N). ...
-//
-//	fields: [0]="[client"  [1]="\"IP\"]"  [2]="Coraza:"  [3]="Access"  [4]="allowed"|"denied"|...
-//
-// The DisruptiveAction field is internal to Coraza and not exposed through the public
-// MatchedRule interface, so this is the only way to distinguish allow from deny.
-func corazaAction(errLog string) string {
-	fields := strings.Fields(errLog)
-	// fields[0]="[client"  fields[1]="\"IP\"]"  fields[2]="Coraza:"
-	// fields[3]="Access"   fields[4]="allowed"|"denied"|...
-	// Non-disruptive: fields[3]="Warning." → no "Access" token → "pass"
-	if len(fields) >= 5 && fields[3] == "Access" {
-		return strings.TrimRight(fields[4], ".")
-	}
-	if len(fields) >= 4 && fields[3] == "Warning." {
-		return "pass"
-	}
-	return "unknown"
+	return s
 }
 
 func (c *corazaWAF) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	tx := c.waf.NewTransaction()
 	defer func() {
 		tx.ProcessLogging()
+		c.logDecision(req, tx)
 		if err := tx.Close(); err != nil {
 			log.Ctx(req.Context()).Warn().Err(err).Str("middleware", c.name).Msg("corazawaf: error closing transaction")
 		}
