@@ -358,6 +358,11 @@ func (in *CorazaWAF) DeepCopyInto(out *CorazaWAF) {
 		*out = make([]string, len(*in))
 		copy(*out, *in)
 	}
+	if in.IPStrategy != nil {
+		in, out := &in.IPStrategy, &out.IPStrategy
+		*out = new(IPStrategy)
+		(*in).DeepCopyInto(*out)
+	}
 	return
 }
 

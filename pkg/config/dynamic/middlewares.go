@@ -103,6 +103,11 @@ type CorazaWAF struct {
 	// InspectResponseBody enables response body inspection.
 	// This buffers the entire response in memory before sending it — disable for streaming endpoints.
 	InspectResponseBody bool `json:"inspectResponseBody,omitempty" toml:"inspectResponseBody,omitempty" yaml:"inspectResponseBody,omitempty" export:"true"`
+	// IPStrategy selects the client IP reported in the logs and exposed to the rules as REMOTE_ADDR.
+	// Depth and ExcludedIPs read the X-Forwarded-For header, which the entry point only keeps
+	// when the peer is one of its forwardedHeaders.trustedIPs.
+	// The remote address of the connection is used when unset, or when no valid IP can be selected.
+	IPStrategy *IPStrategy `json:"ipStrategy,omitempty" toml:"ipStrategy,omitempty" yaml:"ipStrategy,omitempty" export:"true"`
 }
 
 // +k8s:deepcopy-gen=true

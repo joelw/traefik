@@ -197,6 +197,10 @@
         useOWASPCRS = true
         maxBodySize = 42
         inspectResponseBody = true
+        [http.middlewares.Middleware08.corazaWAF.ipStrategy]
+          depth = 42
+          excludedIPs = ["foobar", "foobar"]
+          ipv6Subnet = 42
     [http.middlewares.Middleware09]
       [http.middlewares.Middleware09.digestAuth]
         users = ["foobar", "foobar"]

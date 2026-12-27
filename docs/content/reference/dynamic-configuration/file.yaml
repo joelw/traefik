@@ -209,6 +209,12 @@ http:
         useOWASPCRS: true
         maxBodySize: 42
         inspectResponseBody: true
+        ipStrategy:
+          depth: 42
+          excludedIPs:
+            - foobar
+            - foobar
+          ipv6Subnet: 42
     Middleware09:
       digestAuth:
         users:

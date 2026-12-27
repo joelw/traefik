@@ -2,6 +2,7 @@ package corazawaf
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"io"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/traefik/traefik/v3/pkg/config/dynamic"
@@ -188,4 +190,105 @@ func TestCorazaWAF_RejectsBodyAboveLimit(t *testing.T) {
 
 	assert.Equal(t, http.StatusInternalServerError, rec.Code)
 	assert.NotContains(t, rec.Body.String(), "aaaa")
+}
+
+func TestCorazaWAF_ClientIP(t *testing.T) {
+	const (
+		remoteAddr = "10.0.1.229:41234"
+		remoteIP   = "10.0.1.229"
+	)
+
+	testCases := []struct {
+		desc       string
+		ipStrategy *dynamic.IPStrategy
+		xff        string
+		expected   string
+	}{
+		{
+			desc:     "no strategy ignores X-Forwarded-For",
+			xff:      "203.0.113.7",
+			expected: remoteIP,
+		},
+		{
+			desc:       "depth selects the forwarded IP",
+			ipStrategy: &dynamic.IPStrategy{Depth: 1},
+			xff:        "203.0.113.7",
+			expected:   "203.0.113.7",
+		},
+		{
+			desc:       "depth ignores a spoofed first entry",
+			ipStrategy: &dynamic.IPStrategy{Depth: 1},
+			xff:        "127.0.0.1, 203.0.113.7",
+			expected:   "203.0.113.7",
+		},
+		{
+			desc:       "depth selects an IPv6 address",
+			ipStrategy: &dynamic.IPStrategy{Depth: 1},
+			xff:        "2001:db8::7",
+			expected:   "2001:db8::7",
+		},
+		{
+			desc:       "excludedIPs skips the known proxies",
+			ipStrategy: &dynamic.IPStrategy{ExcludedIPs: []string{"10.0.0.0/8"}},
+			xff:        "203.0.113.7, 10.0.2.147",
+			expected:   "203.0.113.7",
+		},
+		{
+			desc:       "missing header falls back to the remote address",
+			ipStrategy: &dynamic.IPStrategy{Depth: 1},
+			expected:   remoteIP,
+		},
+		{
+			desc:       "too few entries falls back to the remote address",
+			ipStrategy: &dynamic.IPStrategy{Depth: 2},
+			xff:        "203.0.113.7",
+			expected:   remoteIP,
+		},
+		{
+			desc:       "malformed entry falls back to the remote address",
+			ipStrategy: &dynamic.IPStrategy{Depth: 1},
+			xff:        "not-an-ip",
+			expected:   remoteIP,
+		},
+	}
+
+	for _, test := range testCases {
+		t.Run(test.desc, func(t *testing.T) {
+			var logs bytes.Buffer
+			ctx := zerolog.New(&logs).WithContext(t.Context())
+
+			next := http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
+				rw.WriteHeader(http.StatusOK)
+			})
+
+			// Only the expected REMOTE_ADDR is denied, which checks what the rules see.
+			handler, err := New(ctx, next, dynamic.CorazaWAF{
+				Directives: []string{
+					"SecRuleEngine On",
+					`SecRule REMOTE_ADDR "@streq ` + test.expected + `" "id:9000002,phase:1,deny,status:403,log"`,
+				},
+				IPStrategy: test.ipStrategy,
+			}, "test")
+			require.NoError(t, err)
+
+			req := httptest.NewRequest(http.MethodGet, "http://localhost/", nil)
+			req.RemoteAddr = remoteAddr
+			if test.xff != "" {
+				req.Header.Set("X-Forwarded-For", test.xff)
+			}
+
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, req)
+
+			assert.Equal(t, http.StatusForbidden, recorder.Code)
+			assert.Contains(t, logs.String(), `"client_ip":"`+test.expected+`"`)
+		})
+	}
+}
+
+func TestCorazaWAF_InvalidIPStrategy(t *testing.T) {
+	_, err := New(t.Context(), http.NotFoundHandler(), dynamic.CorazaWAF{
+		IPStrategy: &dynamic.IPStrategy{ExcludedIPs: []string{"not-a-cidr"}},
+	}, "test")
+	require.Error(t, err)
 }

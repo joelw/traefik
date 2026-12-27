@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	"github.com/traefik/traefik/v3/pkg/config/dynamic"
+	"github.com/traefik/traefik/v3/pkg/ip"
 	"github.com/traefik/traefik/v3/pkg/middlewares"
 )
 
@@ -31,6 +33,7 @@ type corazaWAF struct {
 	waf         coraza.WAF
 	maxBodySize int64
 	inspectResp bool
+	ipStrategy  ip.Strategy // nil when not configured.
 	name        string
 }
 
@@ -88,11 +91,20 @@ func New(ctx context.Context, next http.Handler, config dynamic.CorazaWAF, middl
 		return nil, fmt.Errorf("corazawaf: failed to initialise WAF: %w", err)
 	}
 
+	var ipStrategy ip.Strategy
+	if config.IPStrategy != nil {
+		ipStrategy, err = config.IPStrategy.Get()
+		if err != nil {
+			return nil, fmt.Errorf("corazawaf: invalid ipStrategy: %w", err)
+		}
+	}
+
 	return &corazaWAF{
 		next:        next,
 		waf:         waf,
 		maxBodySize: maxBodySize,
 		inspectResp: config.InspectResponseBody,
+		ipStrategy:  ipStrategy,
 		name:        middlewareName,
 	}, nil
 }
@@ -254,8 +266,7 @@ func (c *corazaWAF) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	}()
 
 	// Phase 1 — connection + URI.
-	remoteAddr := req.RemoteAddr
-	host, port := splitHostPort(remoteAddr)
+	host, port := c.clientAddr(req)
 	tx.ProcessConnection(host, port, req.Host, 0)
 
 	proto := "HTTP/1.1"
@@ -326,6 +337,18 @@ func writeInterruption(rw http.ResponseWriter, it *types.Interruption) {
 		status = http.StatusForbidden
 	}
 	http.Error(rw, http.StatusText(status), status)
+}
+
+// clientAddr returns the client IP and port to report to Coraza.
+// The port is 0 when the IP comes from the IP strategy, as the port of that client is unknown.
+func (c *corazaWAF) clientAddr(req *http.Request) (string, int) {
+	if c.ipStrategy != nil {
+		if clientIP := c.ipStrategy.GetIP(req); net.ParseIP(clientIP) != nil {
+			return clientIP, 0
+		}
+	}
+
+	return splitHostPort(req.RemoteAddr)
 }
 
 // splitHostPort splits "host:port" into (host, port int). Returns (addr, 0) on error.
