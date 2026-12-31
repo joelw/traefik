@@ -24,14 +24,14 @@ import (
 
 const (
 	typeName           = "CorazaWAF"
-	defaultMaxBodySize = 1 << 20 // 1 MiB
+	defaultMaxBodySize = 1 << 20   // 1 MiB
+	maxInMemoryBody    = 128 << 10 // 128 KiB, as in @coraza.conf-recommended
 )
 
 // corazaWAF is the middleware handler.
 type corazaWAF struct {
 	next        http.Handler
 	waf         coraza.WAF
-	maxBodySize int64
 	inspectResp bool
 	ipStrategy  ip.Strategy // nil when not configured.
 	name        string
@@ -55,8 +55,6 @@ func New(ctx context.Context, next http.Handler, config dynamic.CorazaWAF, middl
 	if config.MaxBodySize > 0 {
 		maxBodySize = config.MaxBodySize
 	}
-	cfg = cfg.WithRequestBodyLimit(int(maxBodySize)).
-		WithRequestBodyInMemoryLimit(int(maxBodySize))
 
 	if config.UseOWASPCRS {
 		// compositeFS routes absolute OS paths to the real filesystem and
@@ -67,12 +65,17 @@ func New(ctx context.Context, next http.Handler, config dynamic.CorazaWAF, middl
 		// Load order:
 		//   1. @coraza.conf-recommended  — base Coraza config (sets DetectionOnly, body parsers, etc.)
 		//   2. @crs-setup.conf.example   — CRS defaults (paranoia level, etc.)
-		//   3. User Directives           — override engine mode, CRS tuning variables
-		//   4. @owasp_crs/*.conf         — all CRS rules
-		//   5. User RulesFiles           — site-specific rules, exclusions, overrides
+		//   3. MaxBodySize               — default for SecRequestBodyLimit
+		//   4. User Directives           — override engine mode, body limits, CRS tuning variables
+		//   5. @owasp_crs/*.conf         — all CRS rules
+		//   6. User RulesFiles           — site-specific rules, exclusions, overrides
 		cfg = cfg.WithDirectives("Include @coraza.conf-recommended")
 		cfg = cfg.WithDirectives("Include @crs-setup.conf.example")
 	}
+
+	// Set as directives, because the WithRequestBodyLimit option would override SecRequestBodyLimit.
+	cfg = cfg.WithDirectives(fmt.Sprintf("SecRequestBodyLimit %d\nSecRequestBodyInMemoryLimit %d",
+		maxBodySize, min(maxBodySize, maxInMemoryBody)))
 
 	for _, d := range config.Directives {
 		cfg = cfg.WithDirectives(d)
@@ -102,7 +105,6 @@ func New(ctx context.Context, next http.Handler, config dynamic.CorazaWAF, middl
 	return &corazaWAF{
 		next:        next,
 		waf:         waf,
-		maxBodySize: maxBodySize,
 		inspectResp: config.InspectResponseBody,
 		ipStrategy:  ipStrategy,
 		name:        middlewareName,
@@ -266,27 +268,24 @@ func (c *corazaWAF) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	}
 
 	// Phase 2 — request body.
-	if req.Body != nil && req.ContentLength != 0 {
-		if req.ContentLength < 0 || req.ContentLength <= c.maxBodySize {
-			// Buffer up to maxBodySize; ReadRequestBodyFrom handles the Coraza body limit.
-			limited := io.LimitReader(req.Body, c.maxBodySize+1)
-			buf := &bytes.Buffer{}
-			n, _ := buf.ReadFrom(limited)
-			// Replace the body so the upstream handler can still read it.
-			req.Body = io.NopCloser(io.MultiReader(bytes.NewReader(buf.Bytes()), req.Body))
-
-			if n <= c.maxBodySize {
-				if it, _, err := tx.ReadRequestBodyFrom(bytes.NewReader(buf.Bytes())); err != nil {
-					log.Ctx(req.Context()).Warn().Err(err).Str("middleware", c.name).Msg("corazawaf: error writing request body")
-				} else if it != nil {
-					writeInterruption(rw, it)
-					return
-				}
-			}
-			// Body above threshold: skip inspection, pass through.
+	if req.Body != nil && req.Body != http.NoBody {
+		// Coraza reads up to SecRequestBodyLimit bytes, or nothing when it doesn't inspect the
+		// body. At the limit, SecRequestBodyLimitAction either rejects the request or has the
+		// rules run on the part read so far.
+		var inspected bytes.Buffer
+		it, _, err := tx.ReadRequestBodyFrom(io.TeeReader(req.Body, &inspected))
+		// Give the next handler the whole body: the part Coraza read, then the rest. It is a copy
+		// because the proxy can still be reading it when the transaction, and its buffer, are closed.
+		req.Body = &replayedBody{Reader: io.MultiReader(&inspected, req.Body), Closer: req.Body}
+		if err != nil {
+			log.Ctx(req.Context()).Warn().Err(err).Str("middleware", c.name).Msg("corazawaf: error reading request body")
+		} else if it != nil {
+			writeInterruption(rw, it)
+			return
 		}
 	}
 
+	// Does nothing when the rules already ran on a partial body.
 	if it, err := tx.ProcessRequestBody(); err != nil {
 		log.Ctx(req.Context()).Warn().Err(err).Str("middleware", c.name).Msg("corazawaf: error processing request body")
 	} else if it != nil {
@@ -306,6 +305,12 @@ func (c *corazaWAF) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	if err := interceptor.finish(); err != nil {
 		log.Ctx(req.Context()).Warn().Err(err).Str("middleware", c.name).Msg("corazawaf: error processing response")
 	}
+}
+
+// replayedBody is a request body whose start has already been read.
+type replayedBody struct {
+	io.Reader
+	io.Closer
 }
 
 // writeInterruption sends the interruption status, or 403 when the rule sets none.

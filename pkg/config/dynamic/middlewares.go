@@ -97,8 +97,10 @@ type CorazaWAF struct {
 	// Include order: @coraza.conf-recommended → @crs-setup.conf.example → Directives → @owasp_crs/*.conf → RulesFiles.
 	// Add "SecRuleEngine On" to Directives to switch from the CRS default (DetectionOnly).
 	UseOWASPCRS bool `json:"useOWASPCRS,omitempty" toml:"useOWASPCRS,omitempty" yaml:"useOWASPCRS,omitempty" export:"true"`
-	// MaxBodySize is the maximum request body size in bytes to inspect (default 1 MiB).
-	// Bodies larger than this threshold are passed through without inspection.
+	// MaxBodySize is the default for SecRequestBodyLimit, in bytes (default 1 MiB).
+	// A SecRequestBodyLimit in Directives takes precedence.
+	// SecRequestBodyLimitAction decides what happens to a body that reaches the limit: Reject (the default)
+	// refuses it with a 413, and ProcessPartial inspects the part within the limit and passes on the whole body.
 	MaxBodySize int64 `json:"maxBodySize,omitempty" toml:"maxBodySize,omitempty" yaml:"maxBodySize,omitempty" export:"true"`
 	// InspectResponseBody enables response body inspection.
 	// This buffers the entire response in memory before sending it — disable for streaming endpoints.
